@@ -1529,6 +1529,16 @@ fn stream_once(admin: &super::admin::Admin, url: &str, dest: &Path, label: &str,
     if !status.is_success() {
         return Err(format!("{status}"));
     }
+    // 小于 256KB 的文件也会用 206 响应 Range 探测请求，此时 probe 里只有 bytes=0-0 的 1 字节；
+    // 不能把它当成完整响应写盘（否则哈希校验失败，后续重试受 403 后整个文件被跳过）。
+    if status.as_u16() == 206 {
+        drop(probe);
+        let response = http_send(url, api_key)?;
+        if !response.status().is_success() {
+            return Err(format!("{}", response.status()));
+        }
+        return write_body(admin, response, dest, label, total, index, count, url);
+    }
     write_body(admin, probe, dest, label, total, index, count, url)
 }
 
