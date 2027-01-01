@@ -406,6 +406,29 @@ final class Sync {
         return local;
     }
 
+
+    private static List<String> unlistedMods(Path instanceDir, Set<String> listedPaths) throws Exception {
+        List<String> out = new ArrayList<>();
+        Path mods = instanceDir.resolve("mods");
+        if (!Files.isDirectory(mods)) {
+            return out;
+        }
+        List<Path> entries;
+        try (var stream = Files.list(mods)) {
+            entries = stream.sorted().collect(java.util.stream.Collectors.toList());
+        }
+        for (Path entry : entries) {
+            if (!Files.isRegularFile(entry)) {
+                continue;
+            }
+            String rel = "mods/" + entry.getFileName();
+            if (!listedPaths.contains(rel) && Policy.shouldDeleteUnlistedMod(rel)) {
+                out.add(rel);
+            }
+        }
+        java.util.Collections.sort(out);
+        return out;
+    }
     static Result apply(Path instanceDir, String side, Client client, Consumer<String> progress) throws Exception {
         return apply(instanceDir, side, client, progress, false);
     }
@@ -538,6 +561,17 @@ final class Sync {
         } else if (wouldDelete > 0) {
             throw new IllegalStateException("远端清单异常或删除比例过高，已拒绝同步以免清空实例");
         }
+        if ("server".equals(side) && remotePathSet.stream().anyMatch(PackPaths::isModPayload)) {
+            for (String rel : unlistedMods(instanceDir, remotePathSet)) {
+                Path target = Fs.resolveInside(instanceDir, rel);
+                if (Files.isRegularFile(target)) {
+                    progress.accept("清理非管理员手动添加的 mod " + rel);
+                    Files.delete(target);
+                    applied.add(Map.of("path", rel, "action", "delete"));
+                }
+                syncedHashes.remove(rel);
+            }
+        }
         List<String> remotePaths = new ArrayList<>();
         Map<String, String> remoteHashes = new LinkedHashMap<>();
         for (Object item : remoteFiles) {
@@ -621,7 +655,17 @@ final class Sync {
             String version = Json.str(status, "official_version");
             if (!fp.isBlank() && fp.equals(Json.str(state, "fingerprint"))
                     && version.equals(Json.str(state, "official_version"))) {
-                return new Check(false, false, "", version);
+                boolean extraMods = false;
+                if ("server".equals(side)) {
+                    java.util.Set<String> statePaths = new java.util.LinkedHashSet<>();
+                    for (Object item : Json.array(state.get("managed_paths"))) {
+                        statePaths.add(Fs.posix(String.valueOf(item)));
+                    }
+                    extraMods = !unlistedMods(instanceDir, statePaths).isEmpty();
+                }
+                if (!extraMods) {
+                    return new Check(false, false, "", version);
+                }
             }
         } catch (Exception ignored) {
             // fall through to full inspect
@@ -666,6 +710,12 @@ final class Sync {
                 if (PackPaths.isModPayload(rel)) {
                     modsChanged = true;
                 }
+            }
+        }
+        if ("server".equals(side) && remotePaths.stream().anyMatch(PackPaths::isModPayload)) {
+            for (String rel : unlistedMods(instanceDir, remotePaths)) {
+                needed = true;
+                modsChanged = true;
             }
         }
         return new Check(needed, modsChanged, "", Json.str(remote, "official_version"));
