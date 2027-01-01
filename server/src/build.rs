@@ -76,6 +76,11 @@ pub fn build_repos(config: &Path, admin: &super::admin::Admin) -> Result<(), Str
     admin.note(format!("私货 {} 个", privates.len()));
     apply_private(&client_dir, &privates, "client")?;
     apply_private(&server_dir, &privates, "server")?;
+    let mut superseded = supersede_official_mods(&client_dir, &privates, "client")?;
+    superseded += supersede_official_mods(&server_dir, &privates, "server")?;
+    if superseded > 0 {
+        admin.note(format!("私货覆盖同 modId 的旧官方文件 {superseded} 个"));
+    }
     let private_paths: std::collections::HashSet<&str> = privates.iter().map(|(rel, _, _)| rel.as_str()).collect();
     let excludes = load_official_excludes(&private_dir);
     let removed = apply_official_excludes(&client_dir, &server_dir, &excludes, &private_paths)?;
@@ -997,6 +1002,110 @@ fn apply_private(dest_root: &Path, privates: &[(String, String, PathBuf)], targe
     Ok(())
 }
 
+fn collect_toml_mod_ids(text: &str, ids: &mut std::collections::HashSet<String>) {
+    let mut in_mods = false;
+    for line in text.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if trimmed.starts_with("[[") {
+            in_mods = trimmed.eq_ignore_ascii_case("[[mods]]");
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            in_mods = false;
+            continue;
+        }
+        if !in_mods {
+            continue;
+        }
+        let Some((key, raw)) = trimmed.split_once('=') else { continue; };
+        if !key.trim().eq_ignore_ascii_case("modId") {
+            continue;
+        }
+        let value = raw.trim();
+        let id = if value.len() >= 2 && ((value.starts_with('\"') && value.ends_with('\"')) || (value.starts_with('\'') && value.ends_with('\''))) {
+            &value[1..value.len() - 1]
+        } else {
+            value
+        };
+        let id = id.trim();
+        if !id.is_empty() {
+            ids.insert(id.to_string());
+        }
+    }
+}
+
+fn read_mod_ids(path: &Path) -> std::collections::HashSet<String> {
+    let mut ids = std::collections::HashSet::new();
+    let Ok(file) = File::open(path) else { return ids; };
+    let Ok(mut archive) = ZipArchive::new(file) else { return ids; };
+    for index in 0..archive.len() {
+        let Ok(mut entry) = archive.by_index(index) else { continue; };
+        let name = entry.name().to_ascii_lowercase();
+        if !matches!(name.as_str(), "meta-inf/mods.toml" | "meta-inf/neoforge.mods.toml" | "fabric.mod.json" | "quilt.mod.json") {
+            continue;
+        }
+        if entry.size() > 1_048_576 {
+            continue;
+        }
+        let mut text = String::new();
+        if entry.read_to_string(&mut text).is_err() {
+            continue;
+        }
+        match name.as_str() {
+            "meta-inf/mods.toml" | "meta-inf/neoforge.mods.toml" => collect_toml_mod_ids(&text, &mut ids),
+            "fabric.mod.json" => {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if let Some(id) = value.get("id").and_then(|value| value.as_str()).map(str::trim) {
+                        if !id.is_empty() { ids.insert(id.to_string()); }
+                    }
+                }
+            }
+            "quilt.mod.json" => {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if let Some(id) = value.pointer("/quilt_loader/id").and_then(|value| value.as_str()).map(str::trim) {
+                        if !id.is_empty() { ids.insert(id.to_string()); }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    ids
+}
+
+fn private_mod_ids(privates: &[(String, String, PathBuf)], side: &str) -> std::collections::HashSet<String> {
+    let mut ids = std::collections::HashSet::new();
+    for (rel, private_side, path) in privates {
+        if !allowed(private_side, side) || !rel.starts_with("mods/") || !rel.to_ascii_lowercase().ends_with(".jar") {
+            continue;
+        }
+        ids.extend(read_mod_ids(path));
+    }
+    ids
+}
+
+fn supersede_official_mods(dest_root: &Path, privates: &[(String, String, PathBuf)], side: &str) -> Result<usize, String> {
+    let overlay_ids = private_mod_ids(privates, side);
+    if overlay_ids.is_empty() {
+        return Ok(0);
+    }
+    let private_paths: std::collections::HashSet<&str> = privates.iter()
+        .filter(|(_, private_side, _)| allowed(private_side, side))
+        .map(|(rel, _, _)| rel.as_str())
+        .collect();
+    let mut removed = 0usize;
+    for (rel, path) in index_tree(&dest_root.join("mods")) {
+        let full_rel = format!("mods/{rel}");
+        if private_paths.contains(full_rel.as_str()) || !full_rel.to_ascii_lowercase().ends_with(".jar") {
+            continue;
+        }
+        if read_mod_ids(&path).iter().any(|id| overlay_ids.contains(id)) {
+            fs::remove_file(&path).map_err(|error| error.to_string())?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
 fn manifest_files(root: &Path, privates: &[(String, String, PathBuf)], objects: &Path) -> Result<Vec<serde_json::Value>, String> {
     let overlay: std::collections::HashSet<&str> = privates.iter().map(|(rel, _, _)| rel.as_str()).collect();
     let mut files = Vec::new();
@@ -1760,6 +1869,80 @@ fn chrono_stamp() -> String {
     seconds.to_string()
 }
 
+#[cfg(test)]
+mod mod_supersede_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use zip::write::SimpleFileOptions;
+
+    fn scratch(name: &str) -> PathBuf {
+        let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("{name}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_jar(path: &Path, mods: &[(&str, &[&str])]) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut zip = zip::ZipWriter::new(File::create(path).unwrap());
+        let mut toml = String::new();
+        for (mod_id, deps) in mods {
+            toml.push_str("[[mods]]\nmodId = \"");
+            toml.push_str(mod_id);
+            toml.push_str("\"\n\n");
+            for dep in *deps {
+                toml.push_str("[[dependencies.");
+                toml.push_str(mod_id);
+                toml.push_str("]]\nmodId = \"");
+                toml.push_str(dep);
+                toml.push_str("\"\n");
+            }
+        }
+        zip.start_file("META-INF/neoforge.mods.toml", SimpleFileOptions::default()).unwrap();
+        zip.write_all(toml.as_bytes()).unwrap();
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn private_overlay_supersedes_same_mod_id_only() {
+        let dir = scratch("lnsync-supersede");
+        let dest = dir.join("repos").join("client");
+        write_jar(&dest.join("mods").join("sable-2.0.6.jar"), &[("sable", &["neoforge", "minecraft"])]);
+        write_jar(&dest.join("mods").join("other-1.0.jar"), &[("other", &["neoforge"])]);
+        write_jar(&dest.join("mods").join("forge-21.1.jar"), &[("neoforge", &[])]);
+        let private = dir.join("private").join("mods").join("sable-2.0.7.jar");
+        write_jar(&private, &[("sable", &["neoforge", "minecraft"])]);
+        fs::copy(&private, dest.join("mods").join("sable-2.0.7.jar")).unwrap();
+        let privates = vec![("mods/sable-2.0.7.jar".to_string(), "both".to_string(), private)];
+
+        let removed = supersede_official_mods(&dest, &privates, "client").unwrap();
+        assert_eq!(removed, 1);
+        assert!(!dest.join("mods").join("sable-2.0.6.jar").exists());
+        assert!(dest.join("mods").join("sable-2.0.7.jar").is_file());
+        assert!(dest.join("mods").join("other-1.0.jar").is_file());
+        assert!(dest.join("mods").join("forge-21.1.jar").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn private_overlay_respects_side() {
+        let dir = scratch("lnsync-supersede-side");
+        let client = dir.join("client");
+        let server = dir.join("server");
+        write_jar(&client.join("mods").join("sable-2.0.6.jar"), &[("sable", &[])]);
+        write_jar(&server.join("mods").join("sable-2.0.6.jar"), &[("sable", &[])]);
+        let private = dir.join("private").join("mods").join("sable-2.0.7.jar");
+        write_jar(&private, &[("sable", &[])]);
+        let privates = vec![("mods/sable-2.0.7.jar".to_string(), "client".to_string(), private)];
+
+        assert_eq!(supersede_official_mods(&client, &privates, "client").unwrap(), 1);
+        assert_eq!(supersede_official_mods(&server, &privates, "server").unwrap(), 0);
+        assert!(!client.join("mods").join("sable-2.0.6.jar").exists());
+        assert!(server.join("mods").join("sable-2.0.6.jar").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
 #[cfg(test)]
 mod reclaim_tests {
     use super::*;

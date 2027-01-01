@@ -53,6 +53,14 @@ final class PackPaths {
         return path.startsWith("mods/") && path.toLowerCase(Locale.ROOT).endsWith(".jar");
     }
 
+    static boolean isModArtifact(String rel) {
+        String path = Fs.posix(rel);
+        if (!path.startsWith("mods/")) {
+            return false;
+        }
+        return Fs.fileName(path).toLowerCase(Locale.ROOT).contains(".jar");
+    }
+
     static String kind(String rel) {
         String path = Fs.posix(rel);
         if (isModPayload(path)) {

@@ -15,6 +15,14 @@ final class Policy {
         return managed(managedPaths).contains(rel);
     }
 
+    static boolean shouldDeleteUnlistedMod(String path) {
+        String rel = Fs.posix(path);
+        if (!PackPaths.isModArtifact(rel) || isSelf(rel) || rel.startsWith("mods/lnsync")) {
+            return false;
+        }
+        return !PackPaths.protectedLocal(rel);
+    }
+
     static boolean shouldOverwriteLocal(
             String path,
             String side,
