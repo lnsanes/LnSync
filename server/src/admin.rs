@@ -532,15 +532,111 @@ async fn rebuild(app: &App) -> Result<Value, (StatusCode, String)> {
 }
 
 async fn run_build(app: &App) -> Result<(), (StatusCode, String)> {
+    run_build_with(&app.config, &app.admin).await
+}
+
+pub fn spawn_auto_rebuild(config: PathBuf, admin: Arc<Admin>) {
+    tokio::spawn(async move {
+        let mut last: Option<String> = None;
+        let mut pending: Option<String> = None;
+        let mut stable = 0u8;
+        loop {
+            let signature = auto_build_signature(&config);
+            if last.as_deref() != Some(signature.as_str()) {
+                if pending.as_deref() == Some(signature.as_str()) {
+                    stable = stable.saturating_add(1);
+                } else {
+                    pending = Some(signature.clone());
+                    stable = 0;
+                }
+                if stable >= 1 {
+                    let busy = admin.inner.lock().map(|inner| inner.busy).unwrap_or(true);
+                    if busy {
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        continue;
+                    }
+                    admin.note("检测到配置或私货变化，自动重建清单");
+                    match run_build_with(&config, &admin).await {
+                        Ok(()) => {
+                            admin.note("清单自动重建完成");
+                            last = Some(signature);
+                            pending = None;
+                            stable = 0;
+                        }
+                        Err((_, error)) if error.contains("上一项操作") => {
+                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                            continue;
+                        }
+                        Err((_, error)) => {
+                            admin.note(format!("清单自动重建失败: {error}"));
+                            last = Some(signature);
+                            pending = None;
+                            stable = 0;
+                        }
+                    }
+                }
+            } else {
+                pending = None;
+                stable = 0;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+    });
+}
+
+fn auto_build_signature(config: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    if let Ok(bytes) = std::fs::read(config) {
+        hasher.update(&bytes);
+    }
+    let mut root = PathBuf::from(cfg_field(config, "overlay_dir"));
+    if root.as_os_str().is_empty() {
+        root = PathBuf::from("./private");
+    }
+    if !root.is_absolute() {
+        root = config.parent().unwrap_or(Path::new(".")).join(root);
+    }
+    let mut rows = Vec::new();
+    collect_auto_signature(&root, &root, &mut rows);
+    rows.sort();
+    for row in rows {
+        hasher.update(row.as_bytes());
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+fn collect_auto_signature(root: &Path, dir: &Path, rows: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_auto_signature(root, &path, rows);
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
+        let modified = meta.modified().ok()
+            .and_then(|value| value.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|value| format!("{}.{}", value.as_secs(), value.subsec_nanos()))
+            .unwrap_or_default();
+        rows.push(format!("{rel}|{}|{modified}", meta.len()));
+        if let Ok(side) = std::fs::read_to_string(format!("{}.side", path.display())) {
+            rows.push(format!("{}.side|{side}", rel));
+        }
+    }
+}
+
+async fn run_build_with(config: &Path, admin: &Arc<Admin>) -> Result<(), (StatusCode, String)> {
     {
-        let mut inner = app.admin.inner.lock().expect("admin");
+        let mut inner = admin.inner.lock().expect("admin");
         if inner.busy {
             return Err((StatusCode::CONFLICT, "正在处理上一项操作，请稍候".into()));
         }
         inner.busy = true;
     }
-    let config = app.config.clone();
-    let admin = Arc::clone(&app.admin);
+    let config = config.to_path_buf();
+    let admin = Arc::clone(admin);
     // Detach clear from the HTTP request lifetime: if the browser cancels/times out
     // the admin call, axum drops this future and the post-await busy=false never ran,
     // leaving the UI stuck on「处理中」even after logs already said done.

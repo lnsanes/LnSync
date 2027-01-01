@@ -24,9 +24,13 @@ public final class Main {
             return;
         }
         // Internal / e2e: simulate early mod sync (same path as loader entrypoints).
-        if (args.length >= 1 && "gate".equalsIgnoreCase(args[0])) {
+        if (args.length >= 1 && ("gate".equalsIgnoreCase(args[0]) || "gate-server".equalsIgnoreCase(args[0]))) {
             try {
-                System.setProperty("lnsync.forceClient", "true");
+                if ("gate-server".equalsIgnoreCase(args[0])) {
+                    System.setProperty("lnsync.forceServer", "true");
+                } else {
+                    System.setProperty("lnsync.forceClient", "true");
+                }
                 LaunchHook.markEarly();
                 LaunchHook.clientGate();
             } catch (Exception error) {

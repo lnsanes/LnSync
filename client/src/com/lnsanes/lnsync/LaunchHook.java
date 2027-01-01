@@ -27,6 +27,7 @@ public final class LaunchHook {
             return;
         }
         if (isDedicatedServer()) {
+            serverGate();
             return;
         }
         synchronized (LaunchHook.class) {
@@ -40,6 +41,77 @@ public final class LaunchHook {
                 System.err.println("[LnSync] 客户端更新失败: " + error.getMessage());
                 error.printStackTrace();
             }
+        }
+    }
+
+    public static void serverGate() {
+        if (Boolean.getBoolean("lnsync.server.done")) {
+            return;
+        }
+        synchronized (LaunchHook.class) {
+            if (Boolean.getBoolean("lnsync.server.done")) {
+                return;
+            }
+            try {
+                runServerGate();
+                System.setProperty("lnsync.server.done", "true");
+            } catch (Exception error) {
+                System.err.println("[LnSync] 服务端更新失败: " + error.getMessage());
+                error.printStackTrace();
+            }
+        }
+    }
+
+    private static void runServerGate() throws Exception {
+        Path instance = instanceDir();
+        List<String> servers = candidateServers(instance);
+        System.out.println("[LnSync] 服务端实例目录 " + instance);
+        log(instance, "服务端实例目录 " + instance);
+        Exception last = null;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            for (String server : servers) {
+                try {
+                    System.out.println("[LnSync] 服务端检查更新 " + server);
+                    log(instance, "服务端检查更新 " + server);
+                    Sync.Client client = new Sync.Client(server, "server", instance, updateToken(instance));
+                    Sync.Check check = Sync.inspect(instance, "server", client);
+                    System.out.println("[LnSync] 服务端检查结果 needed=" + check.needed
+                            + " modsChanged=" + check.modsChanged + " version=" + check.officialVersion);
+                    if (!check.needed) {
+                        System.out.println("[LnSync] 服务端已是最新。");
+                        log(instance, "服务端已是最新");
+                        return;
+                    }
+                    System.out.println("[LnSync] 服务端发现文件改动，正在同步。");
+                    log(instance, "服务端需要更新，连接 " + server);
+                    Sync.Result result = Sync.apply(instance, "server", client, line -> {
+                        System.out.println("[LnSync] " + line);
+                        log(instance, line);
+                    }, false);
+                    System.out.println("[LnSync] 服务端同步完成 changed=" + result.changed
+                            + " applied=" + result.applied.size() + " keptLocal=" + result.keptLocal.size());
+                    log(instance, "服务端同步完成 changed=" + result.changed);
+                    for (Map<String, String> item : result.applied) {
+                        System.out.println("[LnSync] " + item.get("action") + " " + item.get("path"));
+                    }
+                    return;
+                } catch (Exception error) {
+                    last = error;
+                    System.err.println("[LnSync] 服务端 " + server + " 失败: " + error.getMessage());
+                    log(instance, "服务端 " + server + " 失败: " + error.getMessage());
+                }
+            }
+            if (attempt < 2) {
+                try {
+                    Thread.sleep(1000L);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
+        if (last != null) {
+            throw last;
         }
     }
 
