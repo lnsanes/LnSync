@@ -4,7 +4,7 @@
 
 A generic file updater for Minecraft modpacks. The server hosts files from a content-addressed manifest; the client mod syncs by SHA-256 early in game launch. Forge, NeoForge, Fabric, and Quilt are supported. A universal client jar loads on all four.
 
-Current release: **v0.1.8**
+Current release: **v0.1.9**
 Downloads: https://github.com/lnsanes/LnSync/releases
 
 ---
