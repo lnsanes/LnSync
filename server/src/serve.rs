@@ -113,6 +113,7 @@ pub async fn listen(addr: String, data: PathBuf, config: PathBuf) -> io::Result<
         config,
         overlay,
     };
+    admin::spawn_auto_rebuild(app.config.clone(), std::sync::Arc::clone(&app.admin));
     let gc_data = app.data.clone();
     std::thread::spawn(move || loop {
         if let Ok(_guard) = PACK_BUILD.try_lock() {
